@@ -8,12 +8,34 @@ random.seed(1234)
 np.random.seed(1234)
 tf.set_random_seed(1234)
 
+
+def make_interface_test_points(n_per_sphere=1024):
+    """生成三条界面的独立测试点（不参与训练损失）。
+
+    使用黄金角Fibonacci球面点：每个球面内部等面积分布，且与主程序用于
+    训练的张量积角度网格（K个角度的网格，包含极点重复）不同。
+    返回 [Gamma_1测试点, Gamma_2测试点, Gamma_3测试点]，每个数组形状 (n, 3)。
+    """
+    centers = np.array([[0.25, 0.25, 0.0],
+                        [0.5, -0.25, 0.0],
+                        [0.0, -0.25, 0.25]], dtype=np.float64)
+    radii = np.array([0.2, 0.15, 0.1], dtype=np.float64)
+    n = int(n_per_sphere)
+    idx = np.arange(n, dtype=np.float64)
+    z = 1.0 - 2.0 * (idx + 0.5) / n
+    rho = np.sqrt(np.maximum(0.0, 1.0 - z * z))
+    golden_angle = np.pi * (3.0 - np.sqrt(5.0))
+    theta = golden_angle * idx
+    directions = np.stack([rho * np.cos(theta), rho * np.sin(theta), z], axis=1)
+    return [(centers[k] + radii[k] * directions).astype(np.float32) for k in range(3)]
+
+
 class PhysicsInformedNN:
     # Initialize the class
     def __init__(self, X_b_train, u_train, xt, xt2, xt3,
                  x1_train, x2_train, x3_train, x4_train,
                  X_test, u_test, layerM, layers1, layers2, layers3, layers4,
-                 lr=0.001, log_every=1000):
+                 lr=0.001, log_every=1000, interface_test=None):
         # 训练期实时监控设置
         self.log_every = int(log_every)
         self.history = []
@@ -49,6 +71,12 @@ class PhysicsInformedNN:
         self.x_t_3 = xt3[:, 0:1]
         self.y_t_3 = xt3[:, 1:2]
         self.z_t_3 = xt3[:, 2:3]
+        # 独立的界面误差测试点：只用于计算监控误差，不进入训练损失。
+        if interface_test is None:
+            interface_test = make_interface_test_points()
+        self.if_test_1 = np.asarray(interface_test[0], dtype=np.float32)
+        self.if_test_2 = np.asarray(interface_test[1], dtype=np.float32)
+        self.if_test_3 = np.asarray(interface_test[2], dtype=np.float32)
 
         self.x_te = X_test[:, 0:1]
         self.y_te = X_test[:, 1:2]
@@ -101,6 +129,17 @@ class PhysicsInformedNN:
         self.yt3 = tf.placeholder(tf.float32, shape=[None, self.y_t_3.shape[1]])
         self.zt3 = tf.placeholder(tf.float32, shape=[None, self.z_t_3.shape[1]])
 
+        # 评测用占位符（三个界面分别有独立测试点）
+        self.x_it1 = tf.placeholder(tf.float32, shape=[None, 1])
+        self.y_it1 = tf.placeholder(tf.float32, shape=[None, 1])
+        self.z_it1 = tf.placeholder(tf.float32, shape=[None, 1])
+        self.x_it2 = tf.placeholder(tf.float32, shape=[None, 1])
+        self.y_it2 = tf.placeholder(tf.float32, shape=[None, 1])
+        self.z_it2 = tf.placeholder(tf.float32, shape=[None, 1])
+        self.x_it3 = tf.placeholder(tf.float32, shape=[None, 1])
+        self.y_it3 = tf.placeholder(tf.float32, shape=[None, 1])
+        self.z_it3 = tf.placeholder(tf.float32, shape=[None, 1])
+
         self.xte = tf.placeholder(tf.float32, shape=[None, self.x_te.shape[1]])
         self.yte = tf.placeholder(tf.float32, shape=[None, self.y_te.shape[1]])
         self.zte = tf.placeholder(tf.float32, shape=[None, self.z_te.shape[1]])
@@ -116,6 +155,14 @@ class PhysicsInformedNN:
         self.f_1, self.f_2, self.f_3, self.f_4= self.net_f(self.x1, self.y1, self.z1, self.x2, self.y2, self.z2, self.x3, self.y3, self.z3, self.x4, self.y4, self.z4)
         self.u_t, self.u_dt, self.u_t24, self.u_dt24, self.u_t34, self.u_dt34,\
         self.je, self.fe, self.je24, self.fe24, self.je34, self.fe34 = self.net_dt(self.xt, self.yt, self.zt, self.xt2, self.yt2, self.zt2,self.xt3, self.yt3, self.zt3)
+        # 上面一组是在训练配点上计算的训练监控量；损失仍只用这一组。
+        # 下面一组用独立的界面测试点，只用于报告，不参与反传。
+        self.if_test_results = self.net_dt(
+            self.x_it1, self.y_it1, self.z_it1,
+            self.x_it2, self.y_it2, self.z_it2,
+            self.x_it3, self.y_it3, self.z_it3)
+        (self.test_je, self.test_fe, self.test_je24, self.test_fe24,
+         self.test_je34, self.test_fe34) = self.if_test_results[6:]
 
         self.lossb_2 = tf.reduce_mean(tf.square(self.u_b4 - self.ub))
         self.lossv = tf.reduce_mean(tf.square(self.f_1)) + tf.reduce_mean(tf.square(self.f_2)) \
@@ -130,20 +177,19 @@ class PhysicsInformedNN:
         init = tf.global_variables_initializer()
         self.sess.run(init)
 
-        # 实时输出字段：总损失、分项损失、数值解相对L2误差、三个界面的相对误差。
+        # 实时输出字段：训练配点只报告总损失；不再打印边界/PDE/训练跳跃/训练通量的分项损失。
+        # 数值解误差使用X_test，界面的通量/跳跃误差使用独立界面测试点。
         self.report_names = [
-            "total_loss", "boundary_loss", "pde_loss", "jump_loss", "flux_loss",
-            "u_rel_L2",
+            "total_loss", "u_rel_L2",
             "flux_rel_I1", "jump_rel_I1",
             "flux_rel_I2", "jump_rel_I2",
             "flux_rel_I3", "jump_rel_I3",
         ]
         self.report_ops = [
-            self.loss, self.lossb_2, self.lossv, self.loss_t, self.loss_dt,
-            self.ET,
-            self.fe, self.je,
-            self.fe24, self.je24,
-            self.fe34, self.je34,
+            self.loss, self.ET,
+            self.test_fe, self.test_je,
+            self.test_fe24, self.test_je24,
+            self.test_fe34, self.test_je34,
         ]
 
     def initialize_NN(self, layers):
@@ -469,7 +515,8 @@ class PhysicsInformedNN:
 
     def _print_report_header(self):
         print("=" * 214)
-        print("LIVE MONITOR: losses are MSE; rel_* are relative L2 errors; interface terms use IG-NN only")
+        print("LIVE MONITOR: total_loss on training points; u_rel_L2 on X_test; flux/jump errors on INDEPENDENT interface test points")
+        print("Independent interface test points per interface: {} (not used in training loss)".format(len(self.if_test_1)))
         print("  It       | " + " | ".join("{:>13s}".format(n) for n in self.report_names))
         print("-" * 214)
         self._header_printed = True
@@ -495,6 +542,9 @@ class PhysicsInformedNN:
             self.xt2: self.x_t_2, self.yt2: self.y_t_2, self.zt2: self.z_t_2,
             self.xt3: self.x_t_3, self.yt3: self.y_t_3, self.zt3: self.z_t_3,
             self.xte: self.x_te, self.yte: self.y_te, self.zte: self.z_te, self.ute: self.u_te,
+            self.x_it1: self.if_test_1[:, 0:1], self.y_it1: self.if_test_1[:, 1:2], self.z_it1: self.if_test_1[:, 2:3],
+            self.x_it2: self.if_test_2[:, 0:1], self.y_it2: self.if_test_2[:, 1:2], self.z_it2: self.if_test_2[:, 2:3],
+            self.x_it3: self.if_test_3[:, 0:1], self.y_it3: self.if_test_3[:, 1:2], self.z_it3: self.if_test_3[:, 2:3],
         }
         if not self._header_printed:
             self._print_report_header()
@@ -506,7 +556,7 @@ class PhysicsInformedNN:
 
             if (it % self.log_every == 0) or (it == int(nIter)):
                 vals = self._report(it, tf_dict)
-                rel_u_value = vals[5]  # report_ops 中 u_rel_L2 的位置
+                rel_u_value = vals[1]  # report_ops 中 u_rel_L2 的位置
                 if rel_u_value < tresh:
                     print("Stop at iteration {}: relative solution error {:.5e} < threshold {:.5e}".format(
                         it, rel_u_value, tresh))
@@ -535,6 +585,7 @@ if __name__ == "__main__":
     Opt_Niter = 100000 + 1
     Opt_tresh = 2e-32
     LOG_EVERY = 1000  # 每1000步输出一次全部实时指标；可按需要调小
+    N_INTERFACE_TEST = 1024  # 每条界面的独立测试点数（Fibonacci球面点，不参与训练）
     K = 7 # K^2 界面点
     N = 16
     N2 = 16
@@ -718,15 +769,21 @@ if __name__ == "__main__":
     x3_train = p3(100000)
     x4_train = p4(700)
 
+    interface_test_points = make_interface_test_points(N_INTERFACE_TEST)
     model = PhysicsInformedNN(X_u_train, u_train, xs, xt2, xt3,
                               x1_train, x2_train, x3_train, x4_train,
                               X_test, u_test,
                               layerM, layers1, layers2, layers3, layers4,
-                              lr=LR, log_every=LOG_EVERY)
+                              lr=LR, log_every=LOG_EVERY,
+                              interface_test=interface_test_points)
     start_time = time.time()
-    model.train(Opt_Niter, Opt_tresh)
+    history = model.train(Opt_Niter, Opt_tresh)
     elapsed = time.time() - start_time
     print('Training time: %.4f' % (elapsed))
+    print("Final errors on independent interface test points:")
+    for key in ("flux_rel_I1", "flux_rel_I2", "flux_rel_I3",
+                "jump_rel_I1", "jump_rel_I2", "jump_rel_I3"):
+        print("  {} = {:.6e}".format(key, history[-1][key]))
     u_pred = model.predict(X_test)
 
     print(np.linalg.norm(u_pred - u_test) / (np.linalg.norm(u_test)))
