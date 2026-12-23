@@ -9,25 +9,35 @@ np.random.seed(1234)
 tf.set_random_seed(1234)
 
 
-def make_interface_test_points(n_per_sphere=1024):
-    """生成三条界面的独立测试点（不参与训练损失）。
+def make_interface_points(n_per_sphere=1024, index_offset=0):
+    """在三条球面界面上各生成 n_per_sphere 个黄金角 Fibonacci 球面点。
 
-    使用黄金角Fibonacci球面点：每个球面内部等面积分布，且与主程序用于
-    训练的张量积角度网格（K个角度的网格，包含极点重复）不同。
-    返回 [Gamma_1测试点, Gamma_2测试点, Gamma_3测试点]，每个数组形状 (n, 3)。
+    n_per_sphere 可为任意正整数，点数不再受角度网格大小的限制。
+    index_offset 只改变方位角的起始编号，不改变点数和 z 方向的分层；
+    因此对相同的 n_per_sphere 使用不重叠的编号区间，可得到互不重合的两批点。
+    返回 [Gamma_1点, Gamma_2点, Gamma_3点]，每个数组形状 (n_per_sphere, 3)。
     """
     centers = np.array([[0.25, 0.25, 0.0],
                         [0.5, -0.25, 0.0],
                         [0.0, -0.25, 0.25]], dtype=np.float64)
     radii = np.array([0.2, 0.15, 0.1], dtype=np.float64)
     n = int(n_per_sphere)
+    if n <= 0 or n != n_per_sphere:
+        raise ValueError("n_per_sphere must be a positive integer")
+    if int(index_offset) != index_offset:
+        raise ValueError("index_offset must be an integer")
     idx = np.arange(n, dtype=np.float64)
     z = 1.0 - 2.0 * (idx + 0.5) / n
     rho = np.sqrt(np.maximum(0.0, 1.0 - z * z))
     golden_angle = np.pi * (3.0 - np.sqrt(5.0))
-    theta = golden_angle * idx
+    theta = golden_angle * (idx + int(index_offset))
     directions = np.stack([rho * np.cos(theta), rho * np.sin(theta), z], axis=1)
     return [(centers[k] + radii[k] * directions).astype(np.float32) for k in range(3)]
+
+
+def make_interface_test_points(n_per_sphere=1024, index_offset=0):
+    """生成三条界面的独立误差测试点（保留原函数名，默认坐标不变）。"""
+    return make_interface_points(n_per_sphere, index_offset=index_offset)
 
 
 class PhysicsInformedNN:
@@ -584,9 +594,10 @@ if __name__ == "__main__":
     LR = 0.001
     Opt_Niter = 100000 + 1
     Opt_tresh = 2e-32
-    LOG_EVERY = 1000  # 每1000步输出一次全部实时指标；可按需要调小
-    N_INTERFACE_TEST = 1024  # 每条界面的独立测试点数（Fibonacci球面点，不参与训练）
-    K = 7 # K^2 界面点
+    LOG_EVERY = 1000
+    N_INTERFACE_TEST = 1024  # 每条界面的独立误差测试点数（只用于评测，不参与训练）
+    N_INTERFACE_TRAIN = 50  # 每条界面的训练点数，可改为任意正整数
+    K = 7 #K^2=界面训练点数
     N = 16
     N2 = 16
     N3 = 16
@@ -710,7 +721,7 @@ if __name__ == "__main__":
         x4_t = np.concatenate([np.concatenate([x4_x, x4_y], axis=1), x4_z], axis=1)
         return x4_t
 
-    #界面
+        # 界面
     def r_xy(v, u):
         a = 0.2  # x轴半长
         b = 0.15  # y轴半长
@@ -742,16 +753,27 @@ if __name__ == "__main__":
     X_u_traine6 = np.concatenate([X_u_train1[:, 0][:, None], X_u_train1[:, 1][:, None], -t1], axis=1)
     X_u_train = np.concatenate([X_u_traine1, X_u_traine2, X_u_traine3, X_u_traine4, X_u_traine5, X_u_traine6], axis=0)
 
-    u = np.linspace(0, 2 * np.pi, K)  # 角度 u
-    v = np.linspace(0, np.pi, K)
-    u, v = np.meshgrid(u, v)
-    xt, yt, zt, x2, y2, z2, x3, y3, z3 = r_xy(v, u)
-    xt, yt, zt = np.reshape(xt, [K**2, 1]), np.reshape(yt, [K**2, 1]), np.reshape(zt, [K**2, 1])
-    x2, y2, z2 = np.reshape(x2, [K**2, 1]), np.reshape(y2, [K**2, 1]), np.reshape(z2, [K**2, 1])
-    x3, y3, z3 = np.reshape(x3, [K**2, 1]), np.reshape(y3, [K**2, 1]), np.reshape(z3, [K**2, 1])
-    xs = np.concatenate([xt, yt, zt], axis=1)
-    xt2 = np.concatenate([x2, y2, z2], axis=1)
-    xt3 = np.concatenate([x3, y3, z3], axis=1)
+    # 界面训练点和独立误差测试点共用 Fibonacci 球面点生成函数。
+    # 测试点占编号 [0, N_INTERFACE_TEST)，训练点占其后的编号区间，两批点不重合。
+    interface_test_points = make_interface_points(N_INTERFACE_TEST)
+
+    interface_train_points = make_interface_points(
+        N_INTERFACE_TRAIN, index_offset=N_INTERFACE_TEST)
+    xs, xt2, xt3 = interface_train_points
+
+
+    # 网格界面点
+    # u = np.linspace(0, 2 * np.pi, K)  # 角度 u
+    # v = np.linspace(0, np.pi, K)
+    # u, v = np.meshgrid(u, v)
+    # xt, yt, zt, x2, y2, z2, x3, y3, z3 = r_xy(v, u)
+    # xt, yt, zt = np.reshape(xt, [K ** 2, 1]), np.reshape(yt, [K ** 2, 1]), np.reshape(zt, [K ** 2, 1])
+    # x2, y2, z2 = np.reshape(x2, [K ** 2, 1]), np.reshape(y2, [K ** 2, 1]), np.reshape(z2, [K ** 2, 1])
+    # x3, y3, z3 = np.reshape(x3, [K ** 2, 1]), np.reshape(y3, [K ** 2, 1]), np.reshape(z3, [K ** 2, 1])
+    # xs = np.concatenate([xt, yt, zt], axis=1)
+    # xt2 = np.concatenate([x2, y2, z2], axis=1)
+    # xt3 = np.concatenate([x3, y3, z3], axis=1)
+
     # 外边界精确值
     u_train = u_ext(X_u_train[:, 0][:, None], X_u_train[:, 1][:, None], X_u_train[:, 2][:, None])
 
@@ -769,7 +791,6 @@ if __name__ == "__main__":
     x3_train = p3(100000)
     x4_train = p4(700)
 
-    interface_test_points = make_interface_test_points(N_INTERFACE_TEST)
     model = PhysicsInformedNN(X_u_train, u_train, xs, xt2, xt3,
                               x1_train, x2_train, x3_train, x4_train,
                               X_test, u_test,
